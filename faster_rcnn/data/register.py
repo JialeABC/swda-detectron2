@@ -1,34 +1,75 @@
-from detectron2.data.datasets import register_pascal_voc
+
 from pathlib import Path
 
-dataset_base_dir = Path(__file__).parent.parent.parent / 'datasets'
+from detectron2.data import DatasetCatalog
+from detectron2.data.datasets import register_coco_instances
 
 
-
-dataset_dir = str(dataset_base_dir/ 'itri-taiwan-416-VOCdevkit2007')
-classes = ('person', 'two-wheels', 'four-wheels')
-years = 2007
-split = 'train' # "train", "test", "val", "trainval"
-meta_name = 'itri-taiwan-416_{}'.format(split)
-register_pascal_voc(meta_name, dataset_dir, split, years, classes)
-split = 'val'
-meta_name = 'itri-taiwan-416_{}'.format(split)
-register_pascal_voc(meta_name, dataset_dir, split, years, classes)
+# ==========================================
+# Dataset root
+# ==========================================
+DATA_ROOT = Path(
+    r"D:\Deeplearning_code\yolov8\OSSA\dataset"
+)
 
 
-dataset_dir = str(dataset_base_dir/ 'tokyo-320-v2-VOCdevkit2007')
-classes = ('person', 'two-wheels', 'four-wheels')
-split = 'train' # "train", "test", "val", "trainval"
-meta_name = 'tokyo-320-v2_{}'.format(split)
-register_pascal_voc(meta_name, dataset_dir, split, years, classes)
-split = 'val'
-meta_name = 'tokyo-320-v2_{}'.format(split)
-register_pascal_voc(meta_name, dataset_dir, split, years, classes)
+# ==========================================
+# Dataset registration
+# ==========================================
+def register_vehicle_dataset(
+    dataset_name,
+    annotation_file,
+    image_dir
+):
+
+    annotation_file = DATA_ROOT / annotation_file
+    image_dir = DATA_ROOT / image_dir
+
+    if not annotation_file.is_file():
+        raise FileNotFoundError(
+            f"Annotation file not found: {annotation_file}"
+        )
+
+    if not image_dir.is_dir():
+        raise FileNotFoundError(
+            f"Image directory not found: {image_dir}"
+        )
+
+    if dataset_name not in DatasetCatalog.list():
+
+        register_coco_instances(
+            dataset_name,
+            {"thing_classes": ["vehicle"]},
+            str(annotation_file),
+            str(image_dir),
+        )
 
 
-dataset_dir = str(dataset_base_dir/ 'tokyo-320-test-only-VOCdevkit2007')
-split = 'test' # "train", "test", "val", "trainval"
-classes = ('person', 'two-wheels', 'four-wheels')
-years = 2007
-meta_name = 'tokyo-320_{}'.format(split)
-register_pascal_voc(meta_name, dataset_dir, split, years, classes)
+# ==========================================
+# Source domain: labeled RGB images
+# ==========================================
+register_vehicle_dataset(
+    dataset_name="rgb_train",
+    annotation_file="annotations/rgb_train.json",
+    image_dir="rgb_train",
+)
+
+
+# ==========================================
+# Target domain: unlabeled IR images
+# ==========================================
+register_vehicle_dataset(
+    dataset_name="ir_train",
+    annotation_file="annotations/ir_train.json",
+    image_dir="ir_train",
+)
+
+
+# ==========================================
+# Target domain: labeled IR validation images
+# ==========================================
+register_vehicle_dataset(
+    dataset_name="ir_val",
+    annotation_file="annotations/ir_val.json",
+    image_dir="ir_val",
+)

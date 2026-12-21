@@ -9,6 +9,12 @@ from fvcore.nn.precise_bn import get_bn_modules
 from .evaluation.test import PascalVOCDetectionEvaluator_
 from .data.build import build_DA_detection_train_loader
 
+import os
+import json
+
+from detectron2.evaluation import COCOEvaluator
+from detectron2.data import MetadataCatalog
+
 class _DATrainer(SimpleTrainer):
     # one2one domain adpatation trainer
     def __init__(self, model, source_domain_data_loader, target_domain_data_loader, loss_weight, optimizer):
@@ -54,7 +60,16 @@ class _DATrainer(SimpleTrainer):
         # target domain data loss
         loss_dict_target = self.model(data, input_domain='target')
 
-        loss_dict = {l: self.loss_weight[l] * (loss_dict_source[l] + loss_dict_target[l]) if loss_dict_target.get(l) else self.loss_weight[l] * loss_dict_source[l] for l in self.loss_weight}
+        # loss_dict = {l: self.loss_weight[l] * (loss_dict_source[l] + loss_dict_target[l]) if loss_dict_target.get(l) else self.loss_weight[l] * loss_dict_source[l] for l in self.loss_weight}
+        loss_dict = {}
+
+        for loss_name, weight in self.loss_weight.items():
+            loss_value = loss_dict_source[loss_name]
+
+            if loss_name in loss_dict_target:
+                loss_value = loss_value + loss_dict_target[loss_name]
+
+            loss_dict[loss_name] = weight * loss_value
         losses = sum(loss_dict.values())
         self.optimizer.zero_grad()
         losses.backward()
@@ -116,53 +131,195 @@ class DATrainer(DefaultTrainer):
 
     @classmethod
     def build_evaluator(cls, cfg, dataset_name):
-        return PascalVOCDetectionEvaluator_(dataset_name)
+        evaluator_type = MetadataCatalog.get(
+            dataset_name
+        ).evaluator_type
 
+        if evaluator_type == "coco":
+            return COCOEvaluator(
+                dataset_name,
+                tasks=("bbox",),
+                distributed=True,
+                output_dir=os.path.join(
+                    cfg.OUTPUT_DIR, "inference"
+                )
+            )
+
+        elif evaluator_type == "pascal_voc":
+            return PascalVOCDetectionEvaluator_(
+                dataset_name
+            )
+
+        else:
+            raise NotImplementedError(
+                f"Unsupported evaluator: {evaluator_type}"
+            )
+
+    
     def build_hooks(self):
-        """
-        Build a list of default hooks, including timing, evaluation,
-        checkpointing, lr scheduling, precise BN, writing events.
-        Returns:
-            list[HookBase]:
-        """
         cfg = self.cfg.clone()
         cfg.defrost()
-        cfg.DATALOADER.NUM_WORKERS = 0  # save some memory and time for PreciseBN
+        cfg.DATALOADER.NUM_WORKERS = 0
 
+        # =====================================
+        # Best model tracking
+        # =====================================
+        self.best_ap50 = float("-inf")
+        self.best_iter = 0
+
+        best_metrics_path = os.path.join(
+            cfg.OUTPUT_DIR,
+            "best_metrics.json"
+        )
+
+        # =====================================
+        # Basic training hooks
+        # =====================================
         ret = [
             hooks.IterationTimer(),
             hooks.LRScheduler(),
-            hooks.PreciseBN(
-                # Run at the same freq as (but before) evaluation.
-                cfg.TEST.EVAL_PERIOD,
-                self.model,
-                # Build a new data loader to not affect training
-                self.build_train_loader(cfg),
-                cfg.TEST.PRECISE_BN.NUM_ITER,
-            )
-            if cfg.TEST.PRECISE_BN.ENABLED and get_bn_modules(self.model)
-            else None,
         ]
 
-        # Do PreciseBN before checkpointer, because it updates the model and need to
-        # be saved by checkpointer.
-        # This is not always the best: if checkpointing has a different frequency,
-        # some checkpoints may have more precise statistics than others.
+        # =====================================
+        # Periodic checkpoint
+        # =====================================
         if comm.is_main_process():
-            ret.append(hooks.PeriodicCheckpointer(self.checkpointer, cfg.SOLVER.CHECKPOINT_PERIOD))
+            ret.append(
+                hooks.PeriodicCheckpointer(
+                    self.checkpointer,
+                    cfg.SOLVER.CHECKPOINT_PERIOD
+                )
+            )
 
+        # =====================================
+        # Evaluation and best model saving
+        # =====================================
         def test_and_save_results():
-            self._last_eval_results = self.test(self.cfg, self.model)
+
+            self._last_eval_results = self.test(
+                self.cfg,
+                self.model
+            )
+
+            if comm.is_main_process():
+
+                logger = logging.getLogger("detectron2")
+
+                # Restore historical best metrics
+                if (
+                    self.best_ap50 == float("-inf")
+                    and self.start_iter > 0
+                    and os.path.isfile(best_metrics_path)
+                ):
+                    with open(
+                        best_metrics_path,
+                        "r",
+                        encoding="utf-8"
+                    ) as f:
+                        saved_metrics = json.load(f)
+
+                    self.best_ap50 = float(
+                        saved_metrics["AP50"]
+                    )
+
+                    self.best_iter = int(
+                        saved_metrics["best_iteration"]
+                    )
+
+                    logger.info(
+                        f"Restored best AP50: "
+                        f"{self.best_ap50:.4f}%"
+                    )
+
+                results = self._last_eval_results
+
+                if "bbox" in results:
+
+                    bbox_results = results["bbox"]
+
+                    current_ap50 = float(
+                        bbox_results["AP50"]
+                    )
+
+                    current_iter = self.iter + 1
+
+                    logger.info(
+                        f"Current iteration: {current_iter}"
+                    )
+
+                    logger.info(
+                        f"Current AP50: {current_ap50:.4f}%"
+                    )
+
+                    if current_ap50 > self.best_ap50:
+
+                        self.best_ap50 = current_ap50
+                        self.best_iter = current_iter
+
+                        # Save best weights independently.
+                        # Do not overwrite last_checkpoint.
+                        best_checkpointer = DetectionCheckpointer(
+                            self.model,
+                            save_dir=cfg.OUTPUT_DIR,
+                            save_to_disk=True
+                        )
+
+                        best_checkpointer.tag_last_checkpoint = (
+                            lambda filename: None
+                        )
+
+                        best_checkpointer.save("model_best")
+
+                        best_metrics = {
+                            "best_iteration": self.best_iter,
+                            "AP": float(bbox_results["AP"]),
+                            "AP50": self.best_ap50,
+                            "AP75": float(bbox_results["AP75"])
+                        }
+
+                        with open(
+                            best_metrics_path,
+                            "w",
+                            encoding="utf-8"
+                        ) as f:
+                            json.dump(
+                                best_metrics,
+                                f,
+                                indent=4
+                            )
+
+                        logger.info(
+                            "Best model saved successfully!"
+                        )
+
+                    logger.info(
+                        f"Best AP50: {self.best_ap50:.4f}% "
+                        f"at iteration {self.best_iter}"
+                    )
+
             return self._last_eval_results
 
-        # Do evaluation after checkpointer, because then if it fails,
-        # we can use the saved checkpoint to debug.
-        ret.append(hooks.EvalHook(cfg.TEST.EVAL_PERIOD, test_and_save_results))
+        # =====================================
+        # Periodic evaluation
+        # =====================================
+        ret.append(
+            hooks.EvalHook(
+                cfg.TEST.EVAL_PERIOD,
+                test_and_save_results
+            )
+        )
 
+        # =====================================
+        # Training log
+        # =====================================
         if comm.is_main_process():
-            # Here the default print/log frequency of each writer is used.
-            # run writers in the end, so that evaluation metrics are written
-            ret.append(hooks.PeriodicWriter(self.build_writers(), period=20))
+            ret.append(
+                hooks.PeriodicWriter(
+                    self.build_writers(),
+                    period=20
+                )
+            )
+
         return ret
 
 def fewshot_tuning_cfg(cfg):

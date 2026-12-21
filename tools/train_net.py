@@ -55,56 +55,46 @@ def add_swdarcnn_config(cfg):
     _C.FEWSHOT_TUNING.TEST = _C_.TEST
     _C.FEWSHOT_TUNING.TEST.EVAL_PERIOD = 1000
 
+
 def setup(args):
     cfg = get_cfg()
     add_swdarcnn_config(cfg)
+
+    # Load configuration
     cfg.merge_from_file(args.config_file)
     cfg.merge_from_list(args.opts)
-    now = datetime.now()
-    if args.tuning_only:
-        cfg.OUTPUT_DIR = './outputs/output-tuning-{}'.format(now.strftime("%y-%m-%d_%H-%M"))
-        if args.setting_token:
-            cfg.OUTPUT_DIR = './outputs/output-tuning-{}-{}'.format(args.setting_token, now.strftime("%y-%m-%d_%H-%M"))
-    elif not args.resume:
-        cfg.OUTPUT_DIR = './outputs/output-{}'.format(now.strftime("%y-%m-%d_%H-%M"))
-        if args.setting_token:
-            cfg.OUTPUT_DIR = './outputs/output-{}-{}'.format(args.setting_token, now.strftime("%y-%m-%d_%H-%M"))
+
+    # Use OUTPUT_DIR defined in YAML or command line
+    os.makedirs(cfg.OUTPUT_DIR, exist_ok=True)
+
     cfg.freeze()
-    assert cfg.MODEL.DOMAIN_ADAPTATION_ON or not cfg.MODEL.ROI_HEADS.CONTEXT_REGULARIZATION_ON, \
-        'when using context regularization, network must have domain adapatation head'
+
+    assert (
+        cfg.MODEL.DOMAIN_ADAPTATION_ON
+        or not cfg.MODEL.ROI_HEADS.CONTEXT_REGULARIZATION_ON
+    ), "Context regularization requires domain adaptation heads."
+
     if cfg.MODEL.DOMAIN_ADAPTATION_ON:
-        assert cfg.MODEL.DA_HEADS.LOCAL_ALIGNMENT_ON or cfg.MODEL.DA_HEADS.GLOBAL_ALIGNMENT_ON, \
-        'domain adapatation head must have one alignment head (local or global) at least'
+        assert (
+            cfg.MODEL.DA_HEADS.LOCAL_ALIGNMENT_ON
+            or cfg.MODEL.DA_HEADS.GLOBAL_ALIGNMENT_ON
+        ), "At least one alignment head must be enabled."
+
     if args.tuning_only:
-        assert cfg.MODEL.DOMAIN_ADAPTATION_ON or not cfg.FEWSHOT_TUNING.MODEL.DA_HEADS_FROZEN, 'network has no domain adaptation head, so it can not be frozen'
-        assert not cfg.FEWSHOT_TUNING.DOMAIN_ADAPTATION_TUNING or cfg.MODEL.DOMAIN_ADAPTATION_ON, 'to do domain adaptaion tuning (for inverse domain tuning), network must have domain adaptation head'
+        assert (
+            cfg.MODEL.DOMAIN_ADAPTATION_ON
+            or not cfg.FEWSHOT_TUNING.MODEL.DA_HEADS_FROZEN
+        )
+
+        assert (
+            not cfg.FEWSHOT_TUNING.DOMAIN_ADAPTATION_TUNING
+            or cfg.MODEL.DOMAIN_ADAPTATION_ON
+        )
+
     if not args.test_images:
         default_setup(cfg, args)
+
     return cfg
-
-def test_images(cfg):
-    from detectron2.utils.visualizer import Visualizer, ColorMode
-    from detectron2.data import MetadataCatalog
-    from detectron2.data.datasets import load_voc_instances
-    import cv2
-    from pathlib import Path
-    predictor = DefaultPredictor(cfg)
-
-    for dataset_name in cfg.DATASETS.TEST:
-        now = datetime.now()
-        output_dir = Path(__file__).parent.parent/ 'test_images'/ (dataset_name + '-' + now.strftime("%y-%m-%d_%H-%M"))
-        if not output_dir.parent.is_dir():
-            output_dir.parent.mkdir()
-        if not output_dir.is_dir():
-            output_dir.mkdir()
-        dirname = MetadataCatalog.get(dataset_name).get('dirname')
-        split = MetadataCatalog.get(dataset_name).get('split')
-        thing_classes = MetadataCatalog.get(dataset_name).get('thing_classes')
-        for d in iter(load_voc_instances(dirname, split, thing_classes)):
-            im = cv2.imread(d.get('file_name'))
-            v = Visualizer(im[:, :, ::-1], MetadataCatalog.get(dataset_name), scale=1.2, instance_mode=ColorMode.IMAGE_BW)
-            outputs = predictor(im)
-            cv2.imwrite(str(output_dir/'{}.jpg').format(Path(d.get('file_name')).stem), v.draw_instance_predictions(outputs["instances"].to("cpu")).get_image()[:, :, ::-1])
 
 def main(args):
     cfg = setup(args)
