@@ -1,857 +1,612 @@
-import os
-import sys
-import json
+#python tools/evaluate.py --mode metrics  计算指标#
+#python tools/evaluate.py --mode visualize --vis-max-images 100 --vis-conf 0.25 --vis-seed 42可视化#
 import argparse
-import time
+import json
+from pathlib import Path
+
 import numpy as np
-import torch
 
-# ============================================================
-# Project path
-# ============================================================
 
-PROJECT_ROOT = os.path.dirname(
-    os.path.dirname(os.path.abspath(__file__))
+# ==========================================================
+# 1. Configuration
+# ==========================================================
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = SCRIPT_DIR.parent if SCRIPT_DIR.name == "tools" else SCRIPT_DIR
+
+import sys
+sys.path.insert(0, str(PROJECT_ROOT))
+sys.path.insert(0, str(PROJECT_ROOT / "tools"))
+WORK_DIR = PROJECT_ROOT / "work_dirs" / "swda_rgb2ir"
+WEIGHTS = WORK_DIR / "model_final.pth"
+CONFIG_FILE = PROJECT_ROOT / "configs" / "swda_rgb2ir.yaml"
+OUTPUT_DIR = WORK_DIR / "evaluation_final"
+
+DATASET_NAME = "ir_val"
+GT_JSON = Path(
+    "D:/Deeplearning_code/yolov8/OSSA/dataset/annotations/ir_val.json"
 )
+PRED_JSON = OUTPUT_DIR / "predictions.json"
 
-sys.path.insert(0, PROJECT_ROOT)
+SCORE_THRESHOLD = 0.001
+CONF_THRESHOLD = 0.25
+IOU_THRESHOLD = 0.5
+RPN_NMS_THRESHOLD = 0.7
+RCNN_NMS_THRESHOLD = 0.5
+MAX_DETECTIONS = 300
 
-# ============================================================
-# Detectron2
-# ============================================================
+VISUALIZE = True
 
-from detectron2.config import get_cfg
-from detectron2.checkpoint import DetectionCheckpointer
-from detectron2.data import (
-    DatasetCatalog,
-    MetadataCatalog,
-    build_detection_test_loader,
-)
-from detectron2.modeling import build_model
-from detectron2.evaluation import COCOEvaluator
-from detectron2.structures import Boxes, BoxMode, pairwise_iou
-from detectron2.utils.logger import setup_logger
+VIS_MAX_IMAGES = 100
 
-# ============================================================
-# SWDA registration
-# ============================================================
+VIS_CONF_THRESHOLD = 0.25
 
-import faster_rcnn.data.register
+DRAW_GT = True
 
-from faster_rcnn.meta_archs.swda_rcnn import SWDARCNN
-from faster_rcnn.backbones.fpn_da import build_resnet_fpn_da_backbone
-from faster_rcnn.da_head.da_head import AlignmentHead
-from faster_rcnn.da_head.da_roi_head import DAROIHeads
-
-# Reuse SWDA configuration
-from train_net import add_swdarcnn_config
+RANDOM_SEED = 42
 
 
-# ============================================================
-# Arguments
-# ============================================================
-
-def parse_args():
-
-    parser = argparse.ArgumentParser(
-        description="SWDA RGB-to-IR evaluation"
+# ==========================================================
+# 2. Inference (Detectron2 environment)
+# ==========================================================
+def run_inference():
+    import torch
+    from detectron2.config import get_cfg
+    from detectron2.modeling import build_model
+    from detectron2.checkpoint import DetectionCheckpointer
+    from detectron2.data import (
+        MetadataCatalog, build_detection_test_loader
     )
+    from train_net import add_swdarcnn_config
+    import faster_rcnn.data.register
+    from faster_rcnn.meta_archs.swda_rcnn import SWDARCNN
+    from faster_rcnn.backbones.fpn_da import build_resnet_fpn_da_backbone
+    from faster_rcnn.da_head.da_head import AlignmentHead
+    from faster_rcnn.da_head.da_roi_head import DAROIHeads
 
-    parser.add_argument(
-        "--config-file",
-        type=str,
-        default="configs/swda_rgb2ir.yaml"
-    )
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is not available.")
 
-    parser.add_argument(
-        "--weights",
-        type=str,
-        default="./work_dirs/swda_rgb2ir/model_final.pth"
-    )
+    for path in (WEIGHTS, CONFIG_FILE, GT_JSON):
+        if not path.is_file():
+            raise FileNotFoundError(path)
 
-    parser.add_argument(
-        "--dataset",
-        type=str,
-        default="ir_val"
-    )
-
-    parser.add_argument(
-        "--conf-thres",
-        type=float,
-        default=0.25
-    )
-
-    parser.add_argument(
-        "--iou-thres",
-        type=float,
-        default=0.50
-    )
-
-    parser.add_argument(
-        "--nms-thres",
-        type=float,
-        default=0.50
-    )
-
-    parser.add_argument(
-        "--ap-conf-thres",
-        type=float,
-        default=0.001
-    )
-
-    parser.add_argument(
-        "--max-det",
-        type=int,
-        default=100
-    )
-
-    parser.add_argument(
-        "--device",
-        type=str,
-        default="cuda"
-    )
-
-    parser.add_argument(
-        "--output-dir",
-        type=str,
-        default="./work_dirs/swda_evaluation"
-    )
-
-    return parser.parse_args()
-
-
-# ============================================================
-# Configuration
-# ============================================================
-
-def setup_cfg(args):
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
     cfg = get_cfg()
-
     add_swdarcnn_config(cfg)
-
-    cfg.merge_from_file(args.config_file)
-
-    cfg.MODEL.WEIGHTS = args.weights
-    cfg.MODEL.DEVICE = args.device
-
-    cfg.DATASETS.TEST = (args.dataset,)
-
-    # Keep low-confidence predictions for COCO AP.
-    cfg.MODEL.ROI_HEADS.SCORE_THRESH_TEST = args.ap_conf_thres
-
-    cfg.MODEL.ROI_HEADS.NMS_THRESH_TEST = args.nms_thres
-
-    cfg.TEST.DETECTIONS_PER_IMAGE = args.max_det
-
+    cfg.merge_from_file(str(CONFIG_FILE))
+    cfg.defrost()
+    cfg.MODEL.DEVICE = "cuda"
+    cfg.DATASETS.TEST = (DATASET_NAME,)
     cfg.DATALOADER.NUM_WORKERS = 0
+    cfg.OUTPUT_DIR = str(OUTPUT_DIR)
 
-    cfg.OUTPUT_DIR = args.output_dir
+    cfg.MODEL.ROI_HEADS.SCORE_THRESH_TEST = SCORE_THRESHOLD
+    cfg.MODEL.ROI_HEADS.NMS_THRESH_TEST = RCNN_NMS_THRESHOLD
+    cfg.MODEL.RPN.NMS_THRESH = RPN_NMS_THRESHOLD
+    cfg.TEST.DETECTIONS_PER_IMAGE = MAX_DETECTIONS
 
-    os.makedirs(cfg.OUTPUT_DIR, exist_ok=True)
-
+    # Load SWDA checkpoint separately after constructing the model.
     cfg.freeze()
 
-    return cfg
-
-
-# ============================================================
-# Load ground truth
-# ============================================================
-
-def load_ground_truth(dataset_name):
-
-    dataset_dicts = DatasetCatalog.get(dataset_name)
-
-    gt_dict = {}
-
-    total_gt = 0
-
-    for record in dataset_dicts:
-
-        image_id = record["image_id"]
-
-        boxes = []
-        classes = []
-        crowd_boxes = []
-        crowd_classes = []
-
-        for ann in record.get("annotations", []):
-
-            bbox = BoxMode.convert(
-                ann["bbox"],
-                ann["bbox_mode"],
-                BoxMode.XYXY_ABS
-            )
-
-            if ann.get("iscrowd", 0) == 1:
-
-                crowd_boxes.append(bbox)
-                crowd_classes.append(ann["category_id"])
-
-                continue
-
-            boxes.append(bbox)
-            classes.append(ann["category_id"])
-
-        gt_dict[image_id] = {
-            "boxes": torch.as_tensor(
-                boxes,
-                dtype=torch.float32
-            ).reshape(-1, 4),
-
-            "classes": torch.as_tensor(
-                classes,
-                dtype=torch.int64
-            ),
-
-            "crowd_boxes": torch.as_tensor(
-                crowd_boxes,
-                dtype=torch.float32
-            ).reshape(-1, 4),
-
-            "crowd_classes": torch.as_tensor(
-                crowd_classes,
-                dtype=torch.int64
-            )
-        }
-
-        total_gt += len(boxes)
-
-    return gt_dict, total_gt
-
-
-# ============================================================
-# Prediction matching
-# ============================================================
-
-def match_predictions(
-    pred_boxes,
-    pred_scores,
-    pred_classes,
-    gt_boxes,
-    gt_classes,
-    crowd_boxes,
-    crowd_classes,
-    iou_threshold
-):
-
-    num_pred = len(pred_boxes)
-    num_gt = len(gt_boxes)
-
-    order = torch.argsort(
-        pred_scores,
-        descending=True
-    )
-
-    pred_boxes = pred_boxes[order]
-    pred_scores = pred_scores[order]
-    pred_classes = pred_classes[order]
-
-    matched_gt = set()
-
-    results = []
-
-    if num_pred == 0:
-        return results
-
-    if num_gt > 0:
-
-        iou_matrix = pairwise_iou(
-            Boxes(pred_boxes),
-            Boxes(gt_boxes)
-        )
-
-    else:
-
-        iou_matrix = torch.zeros(
-            (num_pred, 0)
-        )
-
-    for i in range(num_pred):
-
-        score = float(pred_scores[i])
-
-        pred_class = int(pred_classes[i])
-
-        best_iou = 0.0
-        best_gt = -1
-
-        # Match prediction with unmatched GT of the same class.
-        for j in range(num_gt):
-
-            if j in matched_gt:
-                continue
-
-            if pred_class != int(gt_classes[j]):
-                continue
-
-            current_iou = float(iou_matrix[i, j])
-
-            if current_iou > best_iou:
-
-                best_iou = current_iou
-                best_gt = j
-
-        if best_gt >= 0 and best_iou >= iou_threshold:
-
-            matched_gt.add(best_gt)
-
-            results.append({
-                "score": score,
-                "tp": 1,
-                "fp": 0,
-                "iou": best_iou
-            })
-
-        else:
-
-            # Ignore detections sufficiently covered by
-            # same-class crowd regions.
-
-            ignore = False
-
-            if len(crowd_boxes) > 0:
-
-                box = pred_boxes[i]
-
-                pred_area = (
-                    (box[2] - box[0]).clamp(min=0)
-                    * (box[3] - box[1]).clamp(min=0)
-                )
-
-                for k in range(len(crowd_boxes)):
-
-                    if pred_class != int(crowd_classes[k]):
-                        continue
-
-                    crowd = crowd_boxes[k]
-
-                    lt = torch.maximum(
-                        box[:2], crowd[:2]
-                    )
-
-                    rb = torch.minimum(
-                        box[2:], crowd[2:]
-                    )
-
-                    wh = (rb - lt).clamp(min=0)
-
-                    intersection = wh[0] * wh[1]
-
-                    ioa = float(
-                        intersection / (pred_area + 1e-12)
-                    )
-
-                    if ioa >= iou_threshold:
-
-                        ignore = True
-                        break
-
-            if not ignore:
-
-                results.append({
-                    "score": score,
-                    "tp": 0,
-                    "fp": 1,
-                    "iou": 0.0
-                })
-
-    return results
-
-
-# ============================================================
-# Precision / Recall / F1 / Mean IoU
-# ============================================================
-
-def calculate_metrics(
-    all_matches,
-    total_gt,
-    conf_threshold
-):
-
-    selected = [
-        item for item in all_matches
-        if item["score"] >= conf_threshold
-    ]
-
-    tp = sum(item["tp"] for item in selected)
-    fp = sum(item["fp"] for item in selected)
-
-    fn = max(total_gt - tp, 0)
-
-    precision = tp / max(tp + fp, 1)
-
-    recall = tp / max(tp + fn, 1)
-
-    f1 = (
-        2 * precision * recall
-        / max(precision + recall, 1e-12)
-    )
-
-    matched_ious = [
-        item["iou"]
-        for item in selected
-        if item["tp"] == 1
-    ]
-
-    mean_iou = (
-        float(np.mean(matched_ious))
-        if matched_ious else None
-    )
-
-    return {
-        "TP": int(tp),
-        "FP": int(fp),
-        "FN": int(fn),
-        "Precision": float(precision),
-        "Recall": float(recall),
-        "F1": float(f1),
-        "Mean_IoU": mean_iou
-    }
-
-
-# ============================================================
-# Best F1 operating point
-# ============================================================
-
-def calculate_best_f1(all_matches, total_gt):
-
-    if not all_matches:
-
-        return {
-            "Best_F1": 0.0,
-            "Best_Precision": 0.0,
-            "Best_Recall": 0.0,
-            "Best_Confidence": None
-        }
-
-    sorted_matches = sorted(
-        all_matches,
-        key=lambda x: x["score"],
-        reverse=True
-    )
-
-    scores = np.asarray(
-        [item["score"] for item in sorted_matches]
-    )
-
-    tp = np.asarray(
-        [item["tp"] for item in sorted_matches]
-    )
-
-    fp = np.asarray(
-        [item["fp"] for item in sorted_matches]
-    )
-
-    cumulative_tp = np.cumsum(tp)
-    cumulative_fp = np.cumsum(fp)
-
-    precision = cumulative_tp / np.maximum(
-        cumulative_tp + cumulative_fp,
-        1e-12
-    )
-
-    recall = cumulative_tp / max(total_gt, 1)
-
-    f1 = (
-        2 * precision * recall
-        / np.maximum(precision + recall, 1e-12)
-    )
-
-    # Evaluate only complete groups of equal confidence.
-    valid_indices = np.flatnonzero(
-        np.r_[scores[:-1] != scores[1:], True]
-    )
-
-    best_index = valid_indices[
-        np.argmax(f1[valid_indices])
-    ]
-
-    return {
-        "Best_F1": float(f1[best_index]),
-        "Best_Precision": float(precision[best_index]),
-        "Best_Recall": float(recall[best_index]),
-        "Best_Confidence": float(scores[best_index])
-    }
-
-
-# ============================================================
-# Main evaluation
-# ============================================================
-
-def evaluate(args):
-
-    setup_logger()
-
-    if not os.path.isfile(args.weights):
-
-        raise FileNotFoundError(
-            "Model weights not found: {}".format(args.weights)
-        )
-
-    if args.ap_conf_thres > args.conf_thres:
-
-        raise ValueError(
-            "ap-conf-thres must not exceed conf-thres."
-        )
-
-    cfg = setup_cfg(args)
-
-    print("\n" + "=" * 65)
-    print("SWDA RGB-to-IR Evaluation")
-    print("=" * 65)
-
-    print("Config          :", args.config_file)
-    print("Weights         :", args.weights)
-    print("Dataset         :", args.dataset)
-    print("Device          :", args.device)
-    print("Confidence      :", args.conf_thres)
-    print("Matching IoU    :", args.iou_thres)
-    print("NMS threshold   :", args.nms_thres)
-    print("AP confidence   :", args.ap_conf_thres)
-    print("Max detections  :", args.max_det)
-
-    # --------------------------------------------------------
-    # Build model
-    # --------------------------------------------------------
+    print("Backbone:", cfg.MODEL.BACKBONE.NAME)
+    print("Original weights:", cfg.MODEL.WEIGHTS)
+    print("Evaluation weights:", WEIGHTS)
 
     model = build_model(cfg)
-
-    DetectionCheckpointer(model).load(
-        cfg.MODEL.WEIGHTS
-    )
-
+    DetectionCheckpointer(model).load(str(WEIGHTS))
     model.eval()
 
-    # --------------------------------------------------------
-    # Dataset
-    # --------------------------------------------------------
-
-    gt_dict, total_gt = load_ground_truth(
-        args.dataset
-    )
-
-    data_loader = build_detection_test_loader(
-        cfg,
-        args.dataset
-    )
-
-    metadata = MetadataCatalog.get(args.dataset)
-
-    print("Images          :", len(gt_dict))
-    print("GT objects      :", total_gt)
-
-    print(
-        "Classes         :",
-        metadata.get("thing_classes", [])
-    )
-
-    # --------------------------------------------------------
-    # COCO evaluator
-    # Compatible with old Detectron2 API
-    # --------------------------------------------------------
-
-    try:
-
-        evaluator = COCOEvaluator(
-            args.dataset,
-            tasks=("bbox",),
-            distributed=False,
-            output_dir=args.output_dir
-        )
-
-    except TypeError:
-
-        evaluator = COCOEvaluator(
-            args.dataset,
-            cfg,
-            False,
-            args.output_dir
-        )
-
-    evaluator.reset()
-
-    all_matches = []
-
-    total_images = 0
-    total_inference_time = 0.0
-
-    use_cuda = args.device.startswith("cuda")
-
-    # --------------------------------------------------------
-    # Inference
-    # --------------------------------------------------------
-
-    print("\nStarting evaluation...\n")
-
-    with torch.no_grad():
-
-        for inputs in data_loader:
-
-            if use_cuda:
-                torch.cuda.synchronize()
-
-            start_time = time.perf_counter()
-
-            outputs = model(inputs)
-
-            if use_cuda:
-                torch.cuda.synchronize()
-
-            elapsed = time.perf_counter() - start_time
-
-            total_inference_time += elapsed
-
-            # COCO mAP calculation
-            evaluator.process(inputs, outputs)
-
-            # Custom P/R/F1/IoU calculation
-            for input_item, output_item in zip(
-                inputs, outputs
-            ):
-
-                image_id = input_item["image_id"]
-
-                instances = output_item[
-                    "instances"
-                ].to("cpu")
-
-                pred_boxes = instances.pred_boxes.tensor
-
-                pred_scores = instances.scores
-
-                pred_classes = instances.pred_classes
-
-                gt = gt_dict[image_id]
-
-                matches = match_predictions(
-                    pred_boxes,
-                    pred_scores,
-                    pred_classes,
-                    gt["boxes"],
-                    gt["classes"],
-                    gt["crowd_boxes"],
-                    gt["crowd_classes"],
-                    args.iou_thres
-                )
-
-                all_matches.extend(matches)
-
-                total_images += 1
-
-                if total_images % 100 == 0:
-
-                    print(
-                        "Evaluated: {}/{}".format(
-                            total_images,
-                            len(gt_dict)
-                        )
-                    )
-
-    # --------------------------------------------------------
-    # COCO metrics
-    # --------------------------------------------------------
-
-    coco_results = evaluator.evaluate()
-
-    bbox_results = coco_results.get("bbox", {})
-
-    map50 = float(bbox_results.get("AP50", float("nan")))
-    map75 = float(bbox_results.get("AP75", float("nan")))
-    map5095 = float(bbox_results.get("AP", float("nan")))
-
-    # --------------------------------------------------------
-    # Custom metrics
-    # --------------------------------------------------------
-
-    metrics = calculate_metrics(
-        all_matches,
-        total_gt,
-        args.conf_thres
-    )
-
-    best_metrics = calculate_best_f1(
-        all_matches,
-        total_gt
-    )
-
-    fps = total_images / max(
-        total_inference_time, 1e-12
-    )
-
-    latency = (
-        total_inference_time
-        / max(total_images, 1)
-        * 1000
-    )
-
-    # --------------------------------------------------------
-    # Final results
-    # --------------------------------------------------------
-
-    results = {
-
-        "Method": "SWDA",
-
-        "Dataset": args.dataset,
-
-        "Weights": args.weights,
-
-        "Images": total_images,
-
-        "GT_Objects": total_gt,
-
-        "Confidence_Threshold": args.conf_thres,
-
-        "IoU_Threshold": args.iou_thres,
-
-        "NMS_Threshold": args.nms_thres,
-
-        "AP_Confidence_Threshold": args.ap_conf_thres,
-
-        "Max_Detections": args.max_det,
-
-        "TP": metrics["TP"],
-
-        "FP": metrics["FP"],
-
-        "FN": metrics["FN"],
-
-        "Precision": metrics["Precision"] * 100,
-
-        "Recall": metrics["Recall"] * 100,
-
-        "F1": metrics["F1"] * 100,
-
-        "mAP50": map50,
-
-        "mAP75": map75,
-
-        "mAP50-95": map5095,
-
-        "Mean_IoU": (
-            metrics["Mean_IoU"] * 100
-            if metrics["Mean_IoU"] is not None
-            else None
-        ),
-
-        "Best_Precision": (
-            best_metrics["Best_Precision"] * 100
-        ),
-
-        "Best_Recall": (
-            best_metrics["Best_Recall"] * 100
-        ),
-
-        "Best_F1": (
-            best_metrics["Best_F1"] * 100
-        ),
-
-        "Best_Confidence": (
-            best_metrics["Best_Confidence"]
-        ),
-
-        "FPS": fps,
-
-        "Latency_ms": latency
+    loader = build_detection_test_loader(cfg, DATASET_NAME)
+    metadata = MetadataCatalog.get(DATASET_NAME)
+    category_map = {
+        v: k for k, v in
+        metadata.thing_dataset_id_to_contiguous_id.items()
     }
 
-    # --------------------------------------------------------
-    # Print results
-    # --------------------------------------------------------
+    with GT_JSON.open("r", encoding="utf-8") as f:
+        gt_reference = json.load(f)
+    gt_images = {int(im["id"]): im for im in gt_reference["images"]}
+    predictions = []
+    processed_ids = []
 
-    print("\n" + "=" * 65)
-    print("FINAL EVALUATION RESULTS")
-    print("=" * 65)
+    with torch.no_grad():
+        for inputs in loader:
+            outputs = model(inputs)
 
-    for key, value in results.items():
+            for item, output in zip(inputs, outputs):
+                image_id = int(item["image_id"])
+                processed_ids.append(image_id)
+                ref = gt_images[image_id]
+                if (int(item["width"]), int(item["height"])) != (
+                    int(ref["width"]), int(ref["height"])
+                ):
+                    raise RuntimeError(f"Image size mismatch for image_id={image_id}")
+                if Path(item["file_name"]).name != Path(ref["file_name"]).name:
+                    raise RuntimeError(f"Image filename mismatch for image_id={image_id}")
 
-        if isinstance(value, float):
+                instances = output["instances"].to("cpu")
+                boxes = instances.pred_boxes.tensor.numpy()
+                scores = instances.scores.numpy()
+                labels = instances.pred_classes.numpy()
 
-            print("{:<26}: {:.4f}".format(key, value))
+                for box, score, label in zip(boxes, scores, labels):
+                    x1, y1, x2, y2 = map(float, box)
+                    predictions.append({
+                        "image_id": image_id,
+                        "category_id": int(category_map[int(label)]),
+                        "bbox": [x1, y1, x2-x1, y2-y1],
+                        "score": float(score)
+                    })
 
-        else:
+                if len(processed_ids) % 500 == 0:
+                    print(f"Inference: {len(processed_ids)} images")
 
-            print("{:<26}: {}".format(key, value))
+    with GT_JSON.open("r", encoding="utf-8") as f:
+        gt = json.load(f)
 
-    print("=" * 65)
+    expected_ids = {int(im["id"]) for im in gt["images"]}
+    if (set(processed_ids) != expected_ids
+            or len(processed_ids) != len(expected_ids)):
+        raise RuntimeError("Validation image IDs do not match GT.")
 
-    # --------------------------------------------------------
-    # Save JSON
-    # --------------------------------------------------------
+    payload = {
+        "image_ids": processed_ids,
+        "predictions": predictions,
+        "score_threshold": SCORE_THRESHOLD,
+        "max_detections": MAX_DETECTIONS
+    }
 
-    json_path = os.path.join(
-        args.output_dir,
-        "evaluation_results.json"
-    )
+    with PRED_JSON.open("w", encoding="utf-8") as f:
+        json.dump(payload, f, allow_nan=False)
 
-    # Convert undefined COCO metrics to JSON null.
-    for key, value in results.items():
+    print("Images:", len(processed_ids))
+    print("Predictions saved:", PRED_JSON)
 
-        if isinstance(value, float) and not np.isfinite(value):
 
-            results[key] = None
+# ==========================================================
+# 3. Convert COCO data to MMDetection eval_map format
+# ==========================================================
+def prepare_eval_data():
+    from collections import defaultdict
 
-    with open(
-        json_path,
-        "w",
-        encoding="utf-8"
-    ) as f:
+    with GT_JSON.open("r", encoding="utf-8") as f:
+        gt = json.load(f)
 
-        json.dump(
-            results,
-            f,
-            indent=4,
-            ensure_ascii=False,
-            allow_nan=False
+    with PRED_JSON.open("r", encoding="utf-8") as f:
+        payload = json.load(f)
+
+    image_ids = [int(im["id"]) for im in gt["images"]]
+    if (set(payload["image_ids"]) != set(image_ids)
+            or len(payload["image_ids"]) != len(image_ids)):
+        raise RuntimeError("Saved predictions do not cover the validation set.")
+
+    if (payload["score_threshold"] != SCORE_THRESHOLD
+            or payload["max_detections"] != MAX_DETECTIONS):
+        raise RuntimeError("Saved inference settings do not match configuration.")
+
+    categories = gt["categories"]
+    if len(categories) != 1 or categories[0]["name"].lower() != "vehicle":
+        raise ValueError("Expected a single vehicle category.")
+
+    category_id = int(categories[0]["id"])
+    gt_by_image = defaultdict(list)
+    pred_by_image = defaultdict(list)
+
+    def xywh_to_xyxy(box):
+        x, y, w, h = map(float, box)
+        return [x, y, x+w, y+h]
+
+    for ann in gt["annotations"]:
+        if int(ann["category_id"]) != category_id:
+            raise ValueError("Unexpected GT category.")
+        if ann.get("iscrowd", 0) or ann.get("ignore", 0):
+            raise ValueError(
+                "Ignored/crowd GT found. Verify LabelMe conversion "
+                "before comparing with the DINOv2 evaluation."
+            )
+        box = xywh_to_xyxy(ann["bbox"])
+        if box[2] > box[0] and box[3] > box[1]:
+            gt_by_image[int(ann["image_id"])].append(box)
+
+    for pred in payload["predictions"]:
+        if int(pred["category_id"]) != category_id:
+            raise ValueError("Unexpected prediction category.")
+        box = xywh_to_xyxy(pred["bbox"])
+        pred_by_image[int(pred["image_id"])].append(
+            box + [float(pred["score"])]
         )
 
-    # --------------------------------------------------------
-    # Save TXT
-    # --------------------------------------------------------
+    det_results = []
+    annotations = []
 
-    txt_path = os.path.join(
-        args.output_dir,
-        "evaluation_results.txt"
+    for image_id in image_ids:
+        boxes = np.asarray(
+            gt_by_image[image_id], dtype=np.float32
+        ).reshape(-1, 4)
+
+        detections = np.asarray(
+            pred_by_image[image_id], dtype=np.float32
+        ).reshape(-1, 5)
+
+        det_results.append([detections])
+        annotations.append({
+            "bboxes": boxes,
+            "labels": np.zeros(len(boxes), dtype=np.int64)
+        })
+
+    return det_results, annotations
+
+
+# ==========================================================
+# 4. Same metric calculation as DINOv2 do_evaluate()
+# ==========================================================
+def run_metrics():
+    """
+    Compute metrics directly from COCO GT + predictions.json.
+    No MMDetection dependency is required.
+
+    AP uses continuous area under the interpolated precision-recall curve,
+    matching the common VOC-style eval_map convention.
+    """
+    from collections import defaultdict
+
+    det_results, annotations = prepare_eval_data()
+
+    # Recover the COCO image order and category ID.
+    with GT_JSON.open("r", encoding="utf-8") as f:
+        gt = json.load(f)
+    with PRED_JSON.open("r", encoding="utf-8") as f:
+        payload = json.load(f)
+
+    image_ids = [int(im["id"]) for im in gt["images"]]
+    category_id = int(gt["categories"][0]["id"])
+
+    gt_by_image = {
+        image_id: annotations[i]["bboxes"]
+        for i, image_id in enumerate(image_ids)
+    }
+    pred_by_image = defaultdict(list)
+    for pred in payload["predictions"]:
+        if int(pred["category_id"]) != category_id:
+            raise ValueError("Unexpected prediction category.")
+        x, y, w, h = map(float, pred["bbox"])
+        pred_by_image[int(pred["image_id"])].append(
+            ([x, y, x + w, y + h], float(pred["score"]))
+        )
+
+    total_gt = sum(len(boxes) for boxes in gt_by_image.values())
+
+    def box_iou_one_to_many(box, boxes):
+        if len(boxes) == 0:
+            return np.zeros((0,), dtype=np.float64)
+        box = np.asarray(box, dtype=np.float64)
+        boxes = np.asarray(boxes, dtype=np.float64)
+        lt = np.maximum(box[:2], boxes[:, :2])
+        rb = np.minimum(box[2:], boxes[:, 2:])
+        wh = np.maximum(rb - lt, 0.0)
+        inter = wh[:, 0] * wh[:, 1]
+        area1 = max((box[2] - box[0]) * (box[3] - box[1]), 0.0)
+        area2 = np.maximum(
+            (boxes[:, 2] - boxes[:, 0]) *
+            (boxes[:, 3] - boxes[:, 1]), 0.0
+        )
+        return inter / np.maximum(area1 + area2 - inter, 1e-12)
+
+    # Flatten all detections and sort globally by confidence.
+    all_dets = []
+    for image_id in image_ids:
+        for box, score in pred_by_image[image_id]:
+            all_dets.append((score, image_id, box))
+    all_dets.sort(key=lambda x: x[0], reverse=True)
+
+    def evaluate_at_iou(iou_thr, conf_floor=None, return_matches=False):
+        matched = {image_id: set() for image_id in image_ids}
+        tp_flags = []
+        fp_flags = []
+        matched_ious = []
+        used_dets = []
+
+        for score, image_id, box in all_dets:
+            if conf_floor is not None and score < conf_floor:
+                continue
+
+            gt_boxes = gt_by_image[image_id]
+            ious = box_iou_one_to_many(box, gt_boxes)
+
+            if len(ious):
+                # Highest-IoU ground truth first, as in standard eval_map.
+                order = np.argsort(-ious, kind="stable")
+                chosen = None
+                for gt_idx in order:
+                    if ious[gt_idx] >= iou_thr:
+                        chosen = int(gt_idx)
+                        break
+                if chosen is not None and chosen not in matched[image_id]:
+                    matched[image_id].add(chosen)
+                    tp_flags.append(1)
+                    fp_flags.append(0)
+                    matched_ious.append(float(ious[chosen]))
+                    used_dets.append((score, image_id, box, 1))
+                    continue
+
+            tp_flags.append(0)
+            fp_flags.append(1)
+            used_dets.append((score, image_id, box, 0))
+
+        if not tp_flags:
+            precision = recall = ap = 0.0
+            tp = fp = 0
+            fn = total_gt
+        else:
+            tp_cum = np.cumsum(np.asarray(tp_flags, dtype=np.float64))
+            fp_cum = np.cumsum(np.asarray(fp_flags, dtype=np.float64))
+            precision_curve = tp_cum / np.maximum(tp_cum + fp_cum, 1e-12)
+            recall_curve = tp_cum / max(total_gt, 1)
+            precision = float(precision_curve[-1])
+            recall = float(recall_curve[-1])
+            tp = int(tp_cum[-1])
+            fp = int(fp_cum[-1])
+            fn = max(total_gt - tp, 0)
+
+            # VOC-style continuous AP: precision envelope integration.
+            mrec = np.concatenate(([0.0], recall_curve, [1.0]))
+            mpre = np.concatenate(([0.0], precision_curve, [0.0]))
+            for i in range(len(mpre) - 2, -1, -1):
+                mpre[i] = max(mpre[i], mpre[i + 1])
+            change = np.where(mrec[1:] != mrec[:-1])[0]
+            ap = float(np.sum(
+                (mrec[change + 1] - mrec[change]) * mpre[change + 1]
+            ))
+
+        if return_matches:
+            mean_iou = (
+                float(np.mean(matched_ious)) if matched_ious else None
+            )
+            return {
+                "precision": precision,
+                "recall": recall,
+                "tp": tp,
+                "fp": fp,
+                "fn": fn,
+                "mean_iou": mean_iou
+            }
+        return ap
+
+    # Fixed operating point for Precision / Recall / F1 / Mean IoU.
+    pr = evaluate_at_iou(
+        IOU_THRESHOLD,
+        conf_floor=CONF_THRESHOLD,
+        return_matches=True
     )
+    precision = pr["precision"]
+    recall = pr["recall"]
+    f1 = 2 * precision * recall / max(precision + recall, 1e-12)
 
-    with open(
-        txt_path,
-        "w",
-        encoding="utf-8"
-    ) as f:
+    # AP uses all predictions from the low-score inference output.
+    map50 = evaluate_at_iou(0.50)
+    map75 = evaluate_at_iou(0.75)
+    ap_list = [
+        evaluate_at_iou(float(iou))
+        for iou in np.arange(0.50, 0.951, 0.05)
+    ]
+    map5095 = float(np.mean(ap_list))
 
-        f.write("SWDA Evaluation Results\n")
-        f.write("=" * 65 + "\n")
+    results = {
+        "Method": "SWDA",
+        "Images": len(annotations),
+        "Confidence": CONF_THRESHOLD,
+        "MatchingIoU": IOU_THRESHOLD,
+        "Precision": precision,
+        "Recall": recall,
+        "F1": f1,
+        "mAP50": float(map50),
+        "mAP75": float(map75),
+        "mAP50_95": map5095,
+        "Mean_IoU": pr["mean_iou"],
+        "TP": pr["tp"],
+        "FP": pr["fp"],
+        "FN": pr["fn"]
+    }
 
-        for key, value in results.items():
+    print("\n========== IR validation results ==========")
+    print("Images:       {}".format(len(annotations)))
+    print("Confidence:   {:.2f}".format(CONF_THRESHOLD))
+    print("Precision:    {:.4f}".format(precision))
+    print("Recall:       {:.4f}".format(recall))
+    print("mAP@0.5:      {:.4f}".format(map50))
+    print("mAP@0.75:     {:.4f}".format(map75))
+    print("mAP@0.5:0.95: {:.4f}".format(map5095))
+    print("F1:           {:.4f}".format(f1))
+    print("Mean IoU:     {}".format(
+        "{:.4f}".format(pr["mean_iou"])
+        if pr["mean_iou"] is not None else "N/A"
+    ))
+    print("TP: {} | FP: {} | FN: {}".format(
+        pr["tp"], pr["fp"], pr["fn"]
+    ))
 
-            if isinstance(value, float):
+    print("\n========== Paper results (%) ==========")
+    for key in (
+        "Precision", "Recall", "F1", "mAP50",
+        "mAP75", "mAP50_95", "Mean_IoU"
+    ):
+        value = results[key]
+        print("{:<12}: {}".format(
+            key,
+            "{:.2f}%".format(value * 100) if value is not None else "N/A"
+        ))
 
-                f.write(
-                    "{:<26}: {:.4f}\n".format(
-                        key, value
-                    )
-                )
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    result_path = OUTPUT_DIR / "evaluation_results.json"
+    with result_path.open("w", encoding="utf-8") as f:
+        json.dump(results, f, indent=4, allow_nan=False)
 
-            else:
+    print("\nResults saved:", result_path)
 
-                f.write(
-                    "{:<26}: {}\n".format(
-                        key, value
-                    )
-                )
 
-    print("\nResults saved to:")
-    print(json_path)
-    print(txt_path)
+# ==========================================================
+# 5. Entry point
+# ==========================================================
 
-    return results
+# ==========================================================
+# Detection visualization (no model inference required)
+# ==========================================================
+def run_visualization(max_images=VIS_MAX_IMAGES,
+                      conf=VIS_CONF_THRESHOLD, seed=RANDOM_SEED,
+                      selection="random", draw_gt=DRAW_GT):
+    import random
+    from collections import defaultdict
+    import cv2
+
+    image_root = GT_JSON.parent.parent / "ir_val"
+    with GT_JSON.open("r", encoding="utf-8") as f:
+        gt = json.load(f)
+    with PRED_JSON.open("r", encoding="utf-8") as f:
+        payload = json.load(f)
+
+    images = gt["images"]
+    ids = {int(im["id"]) for im in images}
+    if set(payload["image_ids"]) != ids:
+        raise RuntimeError("Prediction image IDs do not match GT.")
+
+    gt_by_image = defaultdict(list)
+    pred_by_image = defaultdict(list)
+    for ann in gt["annotations"]:
+        gt_by_image[int(ann["image_id"])].append(ann)
+    for pred in payload["predictions"]:
+        if pred["score"] >= conf:
+            pred_by_image[int(pred["image_id"])].append(pred)
+
+    if selection == "dense":
+        selected = sorted(
+            images,
+            key=lambda im: len(pred_by_image[int(im["id"])]),
+            reverse=True
+        )[:max_images]
+    else:
+        selected = random.Random(seed).sample(
+            images, min(max_images, len(images))
+        )
+
+    save_dir = OUTPUT_DIR / "visualizations" / (
+        f"{selection}_conf_{conf:g}"
+    )
+    save_dir.mkdir(parents=True, exist_ok=True)
+    category_names = {int(c["id"]): c["name"] for c in gt["categories"]}
+    saved = 0
+
+    for im in selected:
+        image_id = int(im["id"])
+        path = image_root / im["file_name"]
+        if not path.is_file():
+            print("Missing image:", path)
+            continue
+        image = cv2.imdecode(
+            np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_COLOR
+        )
+        if image is None:
+            print("Cannot decode:", path)
+            continue
+
+        h, w = image.shape[:2]
+        sx = w / float(im.get("width", w))
+        sy = h / float(im.get("height", h))
+        thickness = max(1, round(min(h, w) / 400))
+        font_scale = max(0.4, thickness * 0.3)
+
+        def coords(box):
+            x, y, bw, bh = box
+            return (
+                int(np.clip(round(x*sx), 0, w-1)),
+                int(np.clip(round(y*sy), 0, h-1)),
+                int(np.clip(round((x+bw)*sx), 0, w-1)),
+                int(np.clip(round((y+bh)*sy), 0, h-1))
+            )
+
+        if draw_gt:
+            for ann in gt_by_image[image_id]:
+                x1, y1, x2, y2 = coords(ann["bbox"])
+                cv2.rectangle(image, (x1, y1), (x2, y2),
+                              (0, 255, 0), thickness)
+
+        for pred in sorted(pred_by_image[image_id],
+                           key=lambda p: p["score"]):
+            x1, y1, x2, y2 = coords(pred["bbox"])
+            cv2.rectangle(image, (x1, y1), (x2, y2),
+                          (0, 0, 255), thickness)
+            name = category_names.get(int(pred["category_id"]), "vehicle")
+            text = f"{name} {pred['score']:.2f}"
+            (tw, th), baseline = cv2.getTextSize(
+                text, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness
+            )
+            tx = min(x1, max(0, w-tw-4))
+            ty = min(max(y1, th+baseline+4), h-1)
+            cv2.rectangle(image, (tx, max(0, ty-th-baseline-4)),
+                          (min(w-1, tx+tw+4), ty), (0, 0, 255), -1)
+            cv2.putText(image, text, (tx+2, max(th, ty-baseline-2)),
+                        cv2.FONT_HERSHEY_SIMPLEX, font_scale,
+                        (255, 255, 255), thickness, cv2.LINE_AA)
+
+        out = save_dir / f"{image_id}_{path.stem}.png"
+        ok, encoded = cv2.imencode(".png", image)
+        if ok:
+            encoded.tofile(str(out))
+            saved += 1
+            print(f"[{saved}/{len(selected)}] {out.name} | "
+                  f"GT={len(gt_by_image[image_id])} | "
+                  f"Pred={len(pred_by_image[image_id])}")
+        else:
+            print("Cannot encode:", out)
+
+    print(f"Saved {saved}/{len(selected)} images to: {save_dir}")
+    if saved != len(selected):
+        print("Warning: some selected images could not be saved.")
+
+
+def main():
+    global WEIGHTS, CONFIG_FILE, OUTPUT_DIR, PRED_JSON, GT_JSON
+    parser = argparse.ArgumentParser(description="SWDA RGB-to-IR evaluation")
+    parser.add_argument("--weights", type=Path, default=WEIGHTS)
+    parser.add_argument("--config-file", type=Path, default=CONFIG_FILE)
+    parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR)
+    parser.add_argument("--gt-json", type=Path, default=GT_JSON)
+    parser.add_argument(
+        "--mode", choices=["infer", "metrics", "visualize", "all"],
+        default="all"
+    )
+    parser.add_argument("--vis-max-images", type=int, default=VIS_MAX_IMAGES)
+    parser.add_argument("--vis-conf", type=float, default=VIS_CONF_THRESHOLD)
+    parser.add_argument("--vis-seed", type=int, default=RANDOM_SEED)
+    parser.add_argument("--vis-selection", choices=["random", "dense"],
+                        default="random")
+    parser.add_argument("--no-gt", action="store_true")
+    args = parser.parse_args()
+    WEIGHTS = args.weights
+    CONFIG_FILE = args.config_file
+    OUTPUT_DIR = args.output_dir
+    GT_JSON = args.gt_json
+    PRED_JSON = OUTPUT_DIR / "predictions.json"
+    if args.vis_max_images <= 0:
+        parser.error("--vis-max-images must be positive")
+    if not 0 <= args.vis_conf <= 1:
+        parser.error("--vis-conf must be between 0 and 1")
+
+    if args.mode in ("infer", "all"):
+        run_inference()
+
+    if args.mode in ("metrics", "all"):
+        run_metrics()
+
+    if args.mode == "visualize" or (args.mode == "all" and VISUALIZE):
+        run_visualization(
+            max_images=args.vis_max_images,
+            conf=args.vis_conf,
+            seed=args.vis_seed,
+            selection=args.vis_selection,
+            draw_gt=DRAW_GT and not args.no_gt
+        )
 
 
 if __name__ == "__main__":
-
-    args = parse_args()
-
-    evaluate(args)
+    main()
